@@ -11,6 +11,11 @@ export const metadata: Metadata = {
       "Regional Pulse News delivers English-language news coverage from Latin America and Europe.",
     url: "https://regionalpulsenews.com/about",
   },
+  // Without this, the site-wide canonical in layout.tsx (the homepage) applied
+  // here, telling Google this page was a copy of the homepage.
+  alternates: {
+    canonical: "https://regionalpulsenews.com/about",
+  },
 };
 
 export default function AboutPage() {

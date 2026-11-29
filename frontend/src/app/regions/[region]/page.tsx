@@ -1,79 +1,14 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { REGIONS, SITE_URL, countryPath } from "@/lib/regions";
+import { fetchHeadlines } from "@/lib/headlines";
+import HeadlineList from "../HeadlineList";
 
-/* ------------------------------------------------------------------ */
-/*  Region config                                                      */
-/* ------------------------------------------------------------------ */
-
-const SITE_URL = "https://regionalpulsenews.com";
-
-type RegionInfo = {
-  name: string;
-  description: string;
-  countries: string[];
-  sourceCount: number;
-};
-
-const REGIONS: Record<string, RegionInfo> = {
-  "south-america": {
-    name: "South America",
-    description:
-      "English-language news coverage from South America. Translated headlines and summaries from established newspapers and news agencies across Argentina, Bolivia, Brazil, Chile, Colombia, Ecuador, Paraguay, Peru, Uruguay, and Venezuela.",
-    countries: [
-      "Argentina",
-      "Bolivia",
-      "Brazil",
-      "Chile",
-      "Colombia",
-      "Ecuador",
-      "Paraguay",
-      "Peru",
-      "Uruguay",
-      "Venezuela",
-    ],
-    sourceCount: 25,
-  },
-  mexico: {
-    name: "Mexico",
-    description:
-      "English-language news from Mexico. Translated headlines and summaries from major Mexican newspapers and news outlets covering CDMX, Estado de México, Guanajuato, Jalisco, Nuevo León, Oaxaca, and Yucatán.",
-    countries: ["CDMX", "Estado de México", "Guanajuato", "Jalisco", "Nuevo León", "Oaxaca", "Yucatán"],
-    sourceCount: 16,
-  },
-  "central-america": {
-    name: "Central America",
-    description:
-      "English-language news from Central America. Translated headlines from Belize, Costa Rica, El Salvador, Guatemala, Honduras, Nicaragua, and Panama.",
-    countries: [
-      "Belize",
-      "Costa Rica",
-      "El Salvador",
-      "Guatemala",
-      "Honduras",
-      "Nicaragua",
-      "Panama",
-    ],
-    sourceCount: 21,
-  },
-  europe: {
-    name: "Europe",
-    description:
-      "English-language news from Southern Europe and the Mediterranean. Translated headlines and summaries from Croatia, Cyprus, France, Greece, Italy, Malta, Portugal, Spain, and Turkey.",
-    countries: [
-      "Croatia",
-      "Cyprus",
-      "France",
-      "Greece",
-      "Italy",
-      "Malta",
-      "Portugal",
-      "Spain",
-      "Turkey",
-    ],
-    sourceCount: 46,
-  },
-};
+// Rebuild the page with fresh headlines every 15 minutes.
+export const revalidate = 900;
+// A region's headlines can take 10-30s to build on the backend.
+export const maxDuration = 60;
 
 /* ------------------------------------------------------------------ */
 /*  Metadata                                                           */
@@ -117,6 +52,9 @@ export default async function RegionPage({ params }: PageProps) {
   const info = REGIONS[region];
   if (!info) notFound();
 
+  const headlines = await fetchHeadlines(region, null, 20);
+  const countryNames = info.countries.map((c) => c.name);
+
   // FAQ schema for GEO
   const faqJsonLd = {
     "@context": "https://schema.org",
@@ -135,7 +73,7 @@ export default async function RegionPage({ params }: PageProps) {
         name: `What countries does Regional Pulse News cover in ${info.name}?`,
         acceptedAnswer: {
           "@type": "Answer",
-          text: `We cover news from ${info.countries.join(", ")}. Each country has multiple established news sources in our feed.`,
+          text: `We cover news from ${countryNames.join(", ")}. Each country has multiple established news sources in our feed.`,
         },
       },
       {
@@ -173,19 +111,31 @@ export default async function RegionPage({ params }: PageProps) {
         </p>
 
         <section className="mt-8">
+          <h2 className="text-2xl font-bold text-gray-900 dark:text-white">
+            Latest {info.name} headlines
+          </h2>
+          <HeadlineList
+            headlines={headlines}
+            appHref={`/?region=${encodeURIComponent(region)}`}
+            placeName={info.name}
+          />
+        </section>
+
+        <section className="mt-8">
           <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Coverage</h2>
           <p className="mt-2 text-gray-600 dark:text-gray-400">
             We monitor <strong>{info.sourceCount} sources</strong> across{" "}
-            <strong>{info.countries.length}</strong>{" "}
-            {info.countries.length === 1 ? "area" : region === "mexico" ? "states" : "countries"}.
+            <strong>{info.countries.length}</strong> {info.areaWord}. Pick one for its own page:
           </p>
           <ul className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3">
             {info.countries.map((c) => (
-              <li
-                key={c}
-                className="rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm font-medium text-gray-800 dark:border-gray-800 dark:bg-gray-900/50 dark:text-gray-200"
-              >
-                {c}
+              <li key={c.key}>
+                <Link
+                  href={countryPath(region, c.slug)}
+                  className="block rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm font-medium text-gray-800 hover:border-blue-400 hover:text-blue-700 dark:border-gray-800 dark:bg-gray-900/50 dark:text-gray-200 dark:hover:text-blue-300"
+                >
+                  {c.name} news
+                </Link>
               </li>
             ))}
           </ul>
