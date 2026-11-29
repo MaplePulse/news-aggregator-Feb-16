@@ -1,21 +1,31 @@
 import type { MetadataRoute } from "next";
 
-// The Google News sitemap lives under /api/, which is otherwise off limits to
-// crawlers. Allow that one path explicitly (the more specific rule wins) so
-// Google can actually read the sitemap we point it to below.
-const NEWS_SITEMAP_PATH = "/api/sitemap-news";
+// /api/ is off limits to crawlers, except (the more specific rule wins):
+// - the Google News sitemap, so Google can read the sitemap we point it to below;
+// - the read-only headline feeds the homepage loads. When these were blocked,
+//   Google's renderer couldn't load any headlines, saw an empty page and
+//   reported the homepage as a "Soft 404". (next.config.ts marks every /api/
+//   response noindex, so the feeds themselves don't show up in search.)
+// /api/enrich stays blocked, so crawlers never trigger paid translations.
+const ALLOWED_API_PATHS = [
+  "/api/sitemap-news",
+  "/api/top",
+  "/api/subdivisions",
+  "/api/countries",
+  "/api/sources",
+];
 
 export default function robots(): MetadataRoute.Robots {
   return {
     rules: [
       {
         userAgent: "*",
-        allow: ["/", NEWS_SITEMAP_PATH],
+        allow: ["/", ...ALLOWED_API_PATHS],
         disallow: ["/api/"],
       },
       {
         userAgent: "Googlebot-News",
-        allow: ["/", NEWS_SITEMAP_PATH],
+        allow: ["/", ...ALLOWED_API_PATHS],
         disallow: ["/api/"],
       },
     ],
