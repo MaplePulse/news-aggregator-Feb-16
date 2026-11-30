@@ -17,6 +17,11 @@ const nextConfig: NextConfig = {
         source: "/api/:path*",
         headers: [{ key: "X-Robots-Tag", value: "noindex" }],
       },
+      {
+        // Proves to Bluesky that @regionalpulsenews.com is RPN's account.
+        source: "/.well-known/atproto-did",
+        headers: [{ key: "Content-Type", value: "text/plain; charset=utf-8" }],
+      },
     ];
   },
   async redirects() {

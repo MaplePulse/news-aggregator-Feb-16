@@ -1,3 +1,4 @@
+import { SOCIAL_LINKS } from "@/lib/social";
 import type { Metadata } from "next";
 import Script from "next/script";
 import { Geist, Geist_Mono } from "next/font/google";
@@ -277,7 +278,7 @@ export default function RootLayout({
                 width: 512,
                 height: 512,
               },
-              sameAs: [],
+              sameAs: SOCIAL_LINKS.map((s) => s.href),
               description:
                 "English-language news aggregator covering Latin America and Europe. Translated headlines and summaries from regional sources.",
               foundingDate: "2025",

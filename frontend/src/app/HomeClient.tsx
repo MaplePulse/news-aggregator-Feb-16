@@ -1,6 +1,7 @@
 "use client";
 
 import React, { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SOCIAL_LINKS } from "@/lib/social";
 
 type Article = {
   title: string;
@@ -3132,6 +3133,14 @@ export default function HomeClient({ countryLinks }: { countryLinks?: React.Reac
             <a href="/privacy" className="hover:text-gray-600 dark:hover:text-gray-300">Privacy Policy</a>
             <span>·</span>
             <a href="mailto:hello@regionalpulsenews.com" className="hover:text-gray-600 dark:hover:text-gray-300">Contact</a>
+            {SOCIAL_LINKS.map((s) => (
+              <Fragment key={s.name}>
+                <span>·</span>
+                <a href={s.href} target="_blank" rel="noopener" className="hover:text-gray-600 dark:hover:text-gray-300">
+                  {s.name}
+                </a>
+              </Fragment>
+            ))}
           </div>
           {countryLinks}
           <p className="mt-6">© {new Date().getFullYear()} Regional Pulse News</p>
