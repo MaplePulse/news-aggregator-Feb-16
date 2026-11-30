@@ -44,7 +44,14 @@ export async function GET(request: Request) {
       data = { raw: text };
     }
 
-    return NextResponse.json(data, { status: res.status });
+    // Let Vercel's edge keep a good answer for 60s (and serve it while it fetches a
+    // fresh one for up to 10 min). The headlines are the same for everyone asking the
+    // same question, and without this every visit, including Google's page renderer,
+    // waited on the backend; Google gave up on it ("Other error") and saw no headlines.
+    const headers: Record<string, string> = res.ok
+      ? { "Cache-Control": "public, s-maxage=60, stale-while-revalidate=600" }
+      : { "Cache-Control": "no-store" };
+    return NextResponse.json(data, { status: res.status, headers });
   } catch (e: any) {
     return NextResponse.json(
       {
