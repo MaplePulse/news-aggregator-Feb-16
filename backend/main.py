@@ -167,7 +167,7 @@ SOURCES: List[Dict[str, Any]] = [
     },
     {
         "id": "telemundo_uy",
-        "name": "Telemundo (UY)",
+        "name": "Teledoce (UY)",
         "region_key": "south-america",
         "subdivision_key": "uy",
         "country_key": "uy",
@@ -175,8 +175,8 @@ SOURCES: List[Dict[str, Any]] = [
         "country_code": "UY",
         "subdivision_flag_url": "https://flagcdn.com/w40/uy.png",
         "country_flag_url": "https://flagcdn.com/w40/uy.png",
-        "source_logo": "https://www.telemundo.com.uy/favicon.ico",
-        "feed_url": "https://www.telemundo.com.uy/feed/",
+        "source_logo": "https://www.teledoce.com/favicon.ico",
+        "feed_url": "https://www.teledoce.com/feed/",
     },
     {
         "id": "lamanana_uy",
@@ -484,7 +484,7 @@ SOURCES: List[Dict[str, Any]] = [
         "subdivision_flag_url": "https://flagcdn.com/w40/pe.png",
         "country_flag_url": "https://flagcdn.com/w40/pe.png",
         "source_logo": "https://andina.pe/favicon.ico",
-        "feed_url": "https://andina.pe/agencia/feed.aspx",
+        "feed_url": "https://andina.pe/agencia/rss.aspx",
     },
     # --- Ecuador (EC) ---
     {
@@ -724,7 +724,7 @@ SOURCES: List[Dict[str, Any]] = [
         "subdivision_flag_url": "https://flagcdn.com/w40/mx.png",
         "country_flag_url": "https://flagcdn.com/w40/mx.png",
         "source_logo": "https://oem.com.mx/elsoldetoluca/favicon.ico",
-        "feed_url": "https://oem.com.mx/elsoldetoluca/rss.xml",
+        "feed_url": "https://oem.com.mx/elsoldetoluca/rss",
     },
     {
         "id": "diario_de_yucatan",
@@ -911,7 +911,7 @@ SOURCES: List[Dict[str, Any]] = [
         "subdivision_flag_url": "https://flagcdn.com/w40/cr.png",
         "country_flag_url": "https://flagcdn.com/w40/cr.png",
         "source_logo": "https://www.diarioextra.com/favicon.ico",
-        "feed_url": "https://www.diarioextra.com/rss",
+        "feed_url": "https://www.diarioextra.com/feed/",
     },
 
     # --- El Salvador (SV) ---
