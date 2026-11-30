@@ -1733,6 +1733,49 @@ def _db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+_SUMMARY_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"“‘'(])")
+_SUMMARY_META_SUBJECT_RE = re.compile(
+    r"\b(snippet|excerpt|the (provided |source )?text|the (provided |original )?(article|headline|item) (is|does|gives|offers|provides))\b",
+    re.I,
+)
+_SUMMARY_META_LIMIT_RE = re.compile(
+    r"\b(brief|short|truncated|cut off|cuts off|incomplete|repetitive|limited|little|only|no (further|additional|other|more)"
+    r"|not (detail|specify|say|give|provide|include|explain|mention|elaborate|describe|offer|indicate|state|clarify|contain|identify|name|cover)"
+    r"|does ?n[o']t|without (further|additional|specific)|uninformative|general overview|unclear|empty|lacks?)\b",
+    re.I,
+)
+_SUMMARY_LEAD_RE = re.compile(
+    r"^((according to|based on|per|as described in|as noted in|from) the (provided )?(snippet|excerpt|text)\s*,?\s*"
+    r"|the (snippet|excerpt) (also )?(notes|says|reports|indicates|mentions|adds|states|explains|suggests) that\s+)",
+    re.I,
+)
+
+
+def _clean_summary(summary: str) -> str:
+    """Drop the translator's notes about its own input ("The snippet is brief...").
+
+    The model sometimes ends a summary with a remark about the RSS snippet it was
+    given. Readers don't need that, so remove those sentences and strip
+    "According to the snippet," lead-ins. If nothing would be left, keep the original.
+    """
+    s = (summary or "").strip()
+    if not s or not _SUMMARY_META_SUBJECT_RE.search(s):
+        return s
+    kept = []
+    for sent in _SUMMARY_SENT_SPLIT_RE.split(s):
+        t = sent.strip()
+        if not t:
+            continue
+        if _SUMMARY_META_SUBJECT_RE.search(t) and _SUMMARY_META_LIMIT_RE.search(t):
+            continue
+        t = _SUMMARY_LEAD_RE.sub("", t)
+        if t:
+            t = t[0].upper() + t[1:]
+        kept.append(t)
+    out = " ".join(kept).strip()
+    return out or s
+
+
 def _init_db() -> None:
     with _db() as conn:
         # WAL lets the background worker write while requests read.
@@ -1821,6 +1864,19 @@ def _init_db() -> None:
                         "DELETE FROM enrich_cache WHERE link LIKE ? OR link LIKE ?",
                         (f"%://{host}/%", f"%.{host}/%"),
                     )
+            conn.execute("INSERT INTO one_off_fixes (name, done_utc) VALUES (?, ?)", (fix, datetime.now(timezone.utc).isoformat()))
+        fix = "2026-11-strip-snippet-notes"
+        if not conn.execute("SELECT 1 FROM one_off_fixes WHERE name = ?", (fix,)).fetchone():
+            # Until the prompt was reworded, the translator often ended a summary with a
+            # note about its input ("The snippet is brief..."). Clean the saved ones.
+            for table, key in (("enrich_cache", "link"), ("cluster_enrich_cache", "cluster_id")):
+                rows = conn.execute(
+                    f"SELECT {key}, summary_en FROM {table} WHERE summary_en LIKE '%snippet%' OR summary_en LIKE '%excerpt%'"
+                ).fetchall()
+                for row in rows:
+                    cleaned = _clean_summary(row["summary_en"] or "")
+                    if cleaned != (row["summary_en"] or ""):
+                        conn.execute(f"UPDATE {table} SET summary_en = ? WHERE {key} = ?", (cleaned, row[key]))
             conn.execute("INSERT INTO one_off_fixes (name, done_utc) VALUES (?, ?)", (fix, datetime.now(timezone.utc).isoformat()))
         conn.commit()
 
@@ -4307,8 +4363,12 @@ def _translate_system_prompt(categories: List[str]) -> str:
         "Rules:\n"
         "- Return one entry per input item, with the item's id copied exactly.\n"
         "- title_en: natural English headline.\n"
-        "- summary_en: 1–2 sentences, neutral, based ONLY on provided title + snippet.\n"
-        "- If snippet is empty/uninformative: say so briefly.\n"
+        "- summary_en: 1–2 sentences, neutral, based ONLY on provided title + snippet. "
+        "Write it as a news brief about the story itself. Never mention the snippet, the excerpt, "
+        "the headline or the source text, and never comment on what they leave out.\n"
+        "- If the snippet adds nothing beyond the title: one plain sentence restating the main fact.\n"
+        "- If the piece is satire, humour, an opinion column or a reader's letter, say so in the summary "
+        "(e.g. 'A satirical column imagines...', 'An opinion piece argues...').\n"
         f"- category: exactly one of: {', '.join(categories)}\n"
         "- Choose category based on actual article content, NOT the source's own label.\n"
         "- No HTML, no markdown, no backticks.\n"
@@ -4424,7 +4484,7 @@ def _translate_headlines(items: List[Dict[str, str]]) -> List[Dict[str, str]]:
     for p in payload:
         obj = by_id.get(p["id"]) or by_link.get(p["link"]) or {}
         title_en = str(obj.get("title_en") or "").strip()
-        summary_en = str(obj.get("summary_en") or "").strip()
+        summary_en = _clean_summary(str(obj.get("summary_en") or ""))
         category = valid_lower.get(str(obj.get("category") or "").strip().lower(), "")
         if title_en and summary_en:
             done += 1
@@ -5580,6 +5640,385 @@ def worker_status():
 
 
 # ----------------------------
+# Social auto-posting (Bluesky, Telegram)
+#
+# Every few hours, post one translated story to RPN's own Bluesky account and
+# Telegram channel, each linking to the story's page on the site. Regions take
+# turns. Stories come from the pages the background translator already built
+# (top_cache), so posting never triggers extra feed reads or translations.
+#
+# Off unless SOCIAL_POST_ENABLED=1. Each channel switches on when its
+# credentials are set. SOCIAL_DRY_RUN=1 writes the posts to /social-status
+# without sending them.
+# ----------------------------
+
+SOCIAL_SITE_URL = (os.getenv("PUBLIC_SITE_URL") or "https://regionalpulsenews.com").rstrip("/")
+SOCIAL_REGION_ORDER = ["south-america", "mexico", "europe", "central-america"]
+_social_lock = threading.Lock()
+_social_thread: Optional[threading.Thread] = None
+_social_state: Dict[str, Any] = {"last_check_utc": None, "last_error": None, "dry_run_posts": []}
+
+
+def _init_social_db() -> None:
+    with _db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS social_posts (
+              cluster_id TEXT NOT NULL,
+              channel TEXT NOT NULL,
+              region TEXT NOT NULL,
+              subdivision TEXT NOT NULL,
+              title TEXT NOT NULL,
+              ok INTEGER NOT NULL,
+              detail TEXT,
+              posted_utc TEXT NOT NULL,
+              PRIMARY KEY (cluster_id, channel)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_social_posted ON social_posts(posted_utc)")
+
+
+_init_social_db()
+
+
+def _social_channels() -> List[str]:
+    out = []
+    if (os.getenv("BLUESKY_HANDLE") or "").strip() and (os.getenv("BLUESKY_APP_PASSWORD") or "").strip():
+        out.append("bluesky")
+    if (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip() and (os.getenv("TELEGRAM_CHAT_ID") or "").strip():
+        out.append("telegram")
+    return out
+
+
+def _social_slug(title: str) -> str:
+    """Same rule as the site's storySlug(), so links match the story pages."""
+    return re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")[:80]
+
+
+def _social_hashtag(name: str) -> str:
+    plain = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode("ascii")
+    return "".join(w[:1].upper() + w[1:] for w in re.split(r"[^A-Za-z0-9]+", plain) if w)
+
+
+def _social_flag(code: str) -> str:
+    code = (code or "").upper()
+    if len(code) != 2 or not code.isalpha():
+        return ""
+    return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in code)
+
+
+def _social_place(region: str, subdivision: str) -> Dict[str, str]:
+    """Display name, flag and hashtags for a story's country (or Mexican state)."""
+    meta = _region_subdivision_meta(region).get(subdivision) or {}
+    name = meta.get("name") or _region_cfg(region).get("name") or region
+    if region == "mexico":
+        state = "Mexico City" if subdivision == "cdmx" else name
+        return {"label": f"{state}, Mexico", "flag": _social_flag("MX"), "tags": ["Mexico", _social_hashtag(state)]}
+    return {"label": name, "flag": _social_flag(meta.get("code") or ""), "tags": [_social_hashtag(name)]}
+
+
+def _social_story_url(region: str, cluster_id: str, title: str, channel: str) -> str:
+    from urllib.parse import quote
+
+    return (
+        f"{SOCIAL_SITE_URL}/article/{quote(region, safe='')}/{quote(cluster_id, safe='')}/{_social_slug(title)}"
+        f"?utm_source={channel}&utm_medium=social"
+    )
+
+
+def _social_trim(text: str, max_chars: int) -> str:
+    text = (text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    cut = text[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:.-")
+    return cut + "…"
+
+
+_SOCIAL_SKIP_RE = re.compile(
+    r"\b(snippet|excerpt|opinion|column|op-ed|editorial|satir\w*|reader'?s letter|letter to the editor|live blog|horoscopes?|lottery|draw results?)\b", re.I
+)
+
+
+def _social_pick_story(region: str, max_age_h: float = 12.0, exclude: Optional[set] = None) -> Optional[Dict[str, Any]]:
+    """Best translated story in this region that hasn't been posted yet.
+
+    Reads the region's pages from top_cache (built by the translator within the
+    last 3 hours). Prefers stories several outlets covered and countries that
+    haven't had a post in the last day.
+    """
+    now = datetime.now(timezone.utc)
+    fresh_cutoff = (now - timedelta(hours=3)).isoformat()
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT payload_json FROM top_cache WHERE cache_key LIKE ? AND created_utc > ? ORDER BY created_utc DESC",
+            (f"top|region={region}|subdivision=%|range=24h|q=|%", fresh_cutoff),
+        ).fetchall()
+        posted = {r["cluster_id"] for r in conn.execute("SELECT DISTINCT cluster_id FROM social_posts").fetchall()}
+        recent_places = {
+            r["subdivision"]
+            for r in conn.execute(
+                "SELECT DISTINCT subdivision FROM social_posts WHERE region = ? AND posted_utc > ?",
+                (region, (now - timedelta(hours=24)).isoformat()),
+            ).fetchall()
+        }
+        recent_titles = {
+            _norm_title(r["title"])
+            for r in conn.execute(
+                "SELECT title FROM social_posts WHERE posted_utc > ?", ((now - timedelta(days=3)).isoformat(),)
+            ).fetchall()
+        }
+
+    seen: set = set()
+    candidates: List[Tuple[Tuple, Dict[str, Any]]] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except Exception:
+            continue
+        _inject_cluster_cache_into_payload(payload)
+        for cobj in payload.get("clusters") or []:
+            cid = (cobj.get("cluster_id") or "").strip()
+            best = cobj.get("best_item") or {}
+            title = (best.get("title_en") or "").strip()
+            summary = _clean_summary(best.get("summary_en") or "")
+            sub = (best.get("subdivision_key") or payload.get("subdivision") or "").strip()
+            if not cid or cid in seen or cid in posted or cid in (exclude or set()):
+                continue
+            if not title or not summary or not sub or sub == "all":
+                continue
+            seen.add(cid)
+            # Skip opinion pieces, lotteries and the like, and summaries still talking about their input.
+            if _SOCIAL_SKIP_RE.search(title) or _SOCIAL_SKIP_RE.search(summary):
+                continue
+            if _norm_title(title) in recent_titles:
+                continue
+            published = _parse_iso_utc(best.get("published_utc") or "")
+            if not published or (now - published) > timedelta(hours=max_age_h):
+                continue
+            sources = int(cobj.get("sources_count") or 1)
+            key = (sub not in recent_places, min(sources, 3), float(cobj.get("cluster_rank_score") or 0.0))
+            candidates.append(
+                (
+                    key,
+                    {
+                        "cluster_id": cid,
+                        "region": region,
+                        "subdivision": sub,
+                        "title": title,
+                        "summary": summary,
+                        "source": (best.get("source") or "").strip(),
+                        "sources_count": sources,
+                    },
+                )
+            )
+    if not candidates:
+        return None
+    candidates.sort(key=lambda kv: kv[0], reverse=True)
+    return candidates[0][1]
+
+
+def _social_compose_bluesky(story: Dict[str, Any]) -> Dict[str, Any]:
+    """Bluesky post record: text with hashtag facets, plus a link card to the story page."""
+    place = _social_place(story["region"], story["subdivision"])
+    head = f"{place['flag']} {place['label']}: ".lstrip()
+    more = f" + {story['sources_count'] - 1} more" if story["sources_count"] > 1 else ""
+    tags = [t for t in place["tags"] if t]
+    tail = f"\n\nvia {story['source']}{more} · translated by AI\n" + " ".join(f"#{t}" for t in tags)
+    # Bluesky allows 300 characters; keep a margin for emoji counting differences.
+    title = _social_trim(story["title"], 280 - len(head) - len(tail))
+    text = head + title + tail
+
+    # Hashtags sit at the very end, so walk back from there to get each one's byte range.
+    facets = []
+    pos = len(text.encode("utf-8")) - len(" ".join(f"#{t}" for t in tags).encode("utf-8"))
+    for t in tags:
+        n = len(f"#{t}".encode("utf-8"))
+        facets.append(
+            {
+                "index": {"byteStart": pos, "byteEnd": pos + n},
+                "features": [{"$type": "app.bsky.richtext.facet#tag", "tag": t}],
+            }
+        )
+        pos += n + 1
+
+    url = _social_story_url(story["region"], story["cluster_id"], story["title"], "bluesky")
+    return {
+        "$type": "app.bsky.feed.post",
+        "text": text,
+        "createdAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "langs": ["en"],
+        "facets": facets,
+        "embed": {
+            "$type": "app.bsky.embed.external",
+            "external": {
+                "uri": url,
+                "title": _social_trim(story["title"], 300),
+                "description": _social_trim(story["summary"], 300),
+            },
+        },
+    }
+
+
+def _social_compose_telegram(story: Dict[str, Any]) -> str:
+    place = _social_place(story["region"], story["subdivision"])
+    more = f" + {story['sources_count'] - 1} more" if story["sources_count"] > 1 else ""
+    url = _social_story_url(story["region"], story["cluster_id"], story["title"], "telegram")
+    esc = html_lib.escape
+    return (
+        f"{place['flag']} <b>{esc(place['label'])}</b>\n"
+        f"<a href=\"{esc(url, quote=True)}\">{esc(story['title'])}</a>\n\n"
+        f"{esc(_social_trim(story['summary'], 600))}\n\n"
+        f"<i>via {esc(story['source'])}{esc(more)} · translated by AI</i>"
+    )
+
+
+def _social_http_json(url: str, body: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "RegionalPulseNews/1.0", **(headers or {})},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"HTTP {e.code}: {detail}") from None
+
+
+def _social_post_bluesky(record: Dict[str, Any]) -> str:
+    service = (os.getenv("BLUESKY_SERVICE") or "https://bsky.social").rstrip("/")
+    session = _social_http_json(
+        f"{service}/xrpc/com.atproto.server.createSession",
+        {"identifier": os.getenv("BLUESKY_HANDLE", "").strip(), "password": os.getenv("BLUESKY_APP_PASSWORD", "").strip()},
+    )
+    out = _social_http_json(
+        f"{service}/xrpc/com.atproto.repo.createRecord",
+        {"repo": session["did"], "collection": "app.bsky.feed.post", "record": record},
+        headers={"Authorization": f"Bearer {session['accessJwt']}"},
+    )
+    return out.get("uri") or ""
+
+
+def _social_post_telegram(html_text: str) -> str:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    out = _social_http_json(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        {"chat_id": os.getenv("TELEGRAM_CHAT_ID", "").strip(), "text": html_text, "parse_mode": "HTML"},
+    )
+    if not out.get("ok"):
+        raise RuntimeError(str(out)[:300])
+    return str((out.get("result") or {}).get("message_id") or "")
+
+
+def _social_post_once(dry_run: bool) -> Optional[Dict[str, Any]]:
+    """Post the next story (next region in turn). Returns what was posted, or None."""
+    channels = _social_channels()
+    if not channels:
+        return None
+
+    if dry_run:
+        last_region = ((_social_state["dry_run_posts"] or [{}])[0].get("story") or {}).get("region")
+    else:
+        with _db() as conn:
+            row = conn.execute("SELECT region FROM social_posts ORDER BY posted_utc DESC LIMIT 1").fetchone()
+        last_region = row["region"] if row else None
+    start = 0
+    if last_region in SOCIAL_REGION_ORDER:
+        start = SOCIAL_REGION_ORDER.index(last_region) + 1
+
+    story = None
+    for i in range(len(SOCIAL_REGION_ORDER)):
+        region = SOCIAL_REGION_ORDER[(start + i) % len(SOCIAL_REGION_ORDER)]
+        if region in LIVE_REGION_KEYS:
+            exclude = {(e.get("story") or {}).get("cluster_id") for e in _social_state["dry_run_posts"]} if dry_run else None
+            story = _social_pick_story(region, exclude=exclude)
+        if story:
+            break
+    if not story:
+        return None
+
+    results: Dict[str, Any] = {}
+    for ch in channels:
+        try:
+            if ch == "bluesky":
+                payload: Any = _social_compose_bluesky(story)
+                ref = "dry-run" if dry_run else _social_post_bluesky(payload)
+            else:
+                payload = _social_compose_telegram(story)
+                ref = "dry-run" if dry_run else _social_post_telegram(payload)
+            results[ch] = {"ok": True, "ref": ref, "post": payload if dry_run else None}
+        except Exception as e:
+            results[ch] = {"ok": False, "error": str(e)[:300]}
+
+    entry = {"story": story, "results": results, "at_utc": _now_utc_iso()}
+    if dry_run:
+        _social_state["dry_run_posts"] = ([entry] + _social_state["dry_run_posts"])[:5]
+        return entry
+
+    with _db() as conn:
+        for ch, res in results.items():
+            conn.execute(
+                "INSERT OR REPLACE INTO social_posts (cluster_id, channel, region, subdivision, title, ok, detail, posted_utc)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    story["cluster_id"], ch, story["region"], story["subdivision"], story["title"],
+                    1 if res["ok"] else 0, res.get("ref") or res.get("error") or "", entry["at_utc"],
+                ),
+            )
+    return entry
+
+
+def _social_loop() -> None:
+    time.sleep(120)  # let the translator warm the pages after a restart
+    while True:
+        interval_s = max(1800, _env_int("SOCIAL_POST_INTERVAL_S", 3 * 3600))
+        dry_run = _env_bool("SOCIAL_DRY_RUN", default=False)
+        try:
+            with _social_lock:
+                _social_state["last_check_utc"] = _now_utc_iso()
+                if dry_run:
+                    last_utc = (_social_state["dry_run_posts"] or [{}])[0].get("at_utc")
+                else:
+                    with _db() as conn:
+                        row = conn.execute("SELECT MAX(posted_utc) AS t FROM social_posts").fetchone()
+                    last_utc = row["t"] if row else None
+                last_dt = _parse_iso_utc(last_utc or "")
+                due = not last_dt or (datetime.now(timezone.utc) - last_dt).total_seconds() >= interval_s
+                if due:
+                    _social_post_once(dry_run)
+                _social_state["last_error"] = None
+        except Exception as e:
+            _social_state["last_error"] = f"{type(e).__name__}: {e}"[:300]
+        time.sleep(300)
+
+
+@app.get("/social-status")
+def social_status():
+    with _db() as conn:
+        recent = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT cluster_id, channel, region, subdivision, title, ok, detail, posted_utc"
+                " FROM social_posts ORDER BY posted_utc DESC LIMIT 12"
+            ).fetchall()
+        ]
+    return {
+        "enabled": _env_bool("SOCIAL_POST_ENABLED", default=False),
+        "dry_run": _env_bool("SOCIAL_DRY_RUN", default=False),
+        "channels": _social_channels(),
+        "interval_s": max(1800, _env_int("SOCIAL_POST_INTERVAL_S", 3 * 3600)),
+        "thread_alive": bool(_social_thread and _social_thread.is_alive()),
+        "last_check_utc": _social_state["last_check_utc"],
+        "last_error": _social_state["last_error"],
+        "recent_posts": recent,
+        "dry_run_posts": _social_state["dry_run_posts"],
+    }
+
+
+# ----------------------------
 # Feedback / Contact form
 # ----------------------------
 
@@ -5639,3 +6078,14 @@ def _start_worker():
     t = threading.Thread(target=_worker_loop, daemon=True, name="pre_enrich_worker")
     _worker_thread = t
     t.start()
+
+
+@app.on_event("startup")
+def _start_social_poster():
+    global _social_thread
+    if not _env_bool("SOCIAL_POST_ENABLED", default=False):
+        return
+    if _social_thread and _social_thread.is_alive():
+        return
+    _social_thread = threading.Thread(target=_social_loop, daemon=True, name="social_poster")
+    _social_thread.start()
