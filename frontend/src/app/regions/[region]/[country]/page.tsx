@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { REGIONS, SITE_URL, countryPath, findCountry } from "@/lib/regions";
 import { fetchHeadlines } from "@/lib/headlines";
 import HeadlineList from "../../HeadlineList";
+import FollowLinks from "../../FollowLinks";
 
 // Rebuild with fresh headlines every 15 minutes.
 export const revalidate = 900;
@@ -141,6 +142,8 @@ export default async function CountryPage({ params }: PageProps) {
             ))}
           </ul>
         </section>
+
+        <FollowLinks />
       </main>
     </>
   );
