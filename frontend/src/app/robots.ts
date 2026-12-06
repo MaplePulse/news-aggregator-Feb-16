@@ -15,6 +15,25 @@ const ALLOWED_API_PATHS = [
   "/api/sources",
 ];
 
+// AI training crawlers are kept off the whole site. In December 2026 they were a
+// large share of the site's traffic (ClaudeBot alone made ~600 requests in 12
+// hours, mostly to different articles), and each new article they open has to be
+// built on the server, which used up Vercel's free allowance and overloaded the
+// backend on Render. They send no readers. Search engines (Googlebot, Bingbot)
+// and AI search tools that link back to the site (OAI-SearchBot, ChatGPT-User,
+// PerplexityBot) are not in this list and stay allowed. Link previews
+// (facebookexternalhit, Twitterbot) are unaffected.
+const BLOCKED_AI_CRAWLERS = [
+  "ClaudeBot",
+  "anthropic-ai",
+  "Amazonbot",
+  "meta-externalagent",
+  "Meta-WebIndexer",
+  "GPTBot",
+  "CCBot",
+  "Bytespider",
+];
+
 export default function robots(): MetadataRoute.Robots {
   return {
     rules: [
@@ -27,6 +46,10 @@ export default function robots(): MetadataRoute.Robots {
         userAgent: "Googlebot-News",
         allow: ["/", ...ALLOWED_API_PATHS],
         disallow: ["/api/"],
+      },
+      {
+        userAgent: BLOCKED_AI_CRAWLERS,
+        disallow: ["/"],
       },
     ],
     sitemap: [

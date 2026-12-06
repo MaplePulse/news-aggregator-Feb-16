@@ -5010,6 +5010,31 @@ def _build_top_clusters(
     return clusters[:lim]
 
 
+# At most this many /top pages are built from scratch at the same time (the
+# background translator's builds count too). Each build downloads and sorts a
+# region's feeds. When ~30 region and country pages were asked for within a few
+# seconds, the builds all ran side by side and pushed the 512Mi container over
+# its memory limit. A request that can't get a slot within TOP_BUILD_WAIT_S gets
+# a quick 503; the site then keeps showing its last good copy of that page.
+_TOP_BUILD_SLOTS = threading.BoundedSemaphore(max(1, _env_int("TOP_BUILD_CONCURRENCY", 2)))
+_TOP_BUILD_WAIT_S = max(1, _env_int("TOP_BUILD_WAIT_S", 15))
+
+
+def _top_cached_response(cache_key: str) -> Optional[Dict[str, Any]]:
+    cached = _top_cache_get(cache_key)
+    if not cached:
+        return None
+    payload, age_s = cached
+
+    _inject_cluster_cache_into_payload(payload)
+
+    payload["cache_hit"] = True
+    payload["cache_age_s"] = age_s
+    payload["cache_ttl_s"] = _top_ttl_s()
+
+    return _strip_internal_fields(payload)
+
+
 @app.get("/top")
 def get_top(
     region: str = DEFAULT_REGION_KEY,
@@ -5036,33 +5061,33 @@ def get_top(
     lim = _hard_cap_limit(r, selected_subdivision, lim)
 
     cache_key = _top_cache_key(r, selected_subdivision, range, q, lim, sources)
-    cached = _top_cache_get(cache_key)
-    if cached:
-        payload, age_s = cached
+    cached_payload = _top_cached_response(cache_key)
+    if cached_payload is not None:
+        return cached_payload
 
-        _inject_cluster_cache_into_payload(payload)
-
-        payload["cache_hit"] = True
-        payload["cache_age_s"] = age_s
-        payload["cache_ttl_s"] = _top_ttl_s()
-
-        payload = _strip_internal_fields(payload)
-        return payload
-
-    clusters = _build_top_clusters(r, selected_subdivision, range, q, lim, source_ids=source_ids or None)
-    payload = {
-        "region": r,
-        "subdivision_label": _region_subdivision_label(r),
-        "subdivision": selected_subdivision,
-        "country": selected_subdivision,  # compatibility
-        "range": range,
-        "q": q,
-        "limit": lim,
-        "count": len(clusters),
-        "clusters": clusters,
-    }
-
-    _top_cache_set(cache_key, payload)
+    if not _TOP_BUILD_SLOTS.acquire(timeout=_TOP_BUILD_WAIT_S):
+        raise HTTPException(status_code=503, detail="Busy building other pages, try again shortly")
+    try:
+        # Another request may have built this page while we waited for a slot.
+        cached_payload = _top_cached_response(cache_key)
+        if cached_payload is not None:
+            return cached_payload
+        clusters = _build_top_clusters(r, selected_subdivision, range, q, lim, source_ids=source_ids or None)
+        payload = {
+            "region": r,
+            "subdivision_label": _region_subdivision_label(r),
+            "subdivision": selected_subdivision,
+            "country": selected_subdivision,  # compatibility
+            "range": range,
+            "q": q,
+            "limit": lim,
+            "count": len(clusters),
+            "clusters": clusters,
+        }
+        # Saved before the slot is handed back, so a request waiting for it finds this page.
+        _top_cache_set(cache_key, payload)
+    finally:
+        _TOP_BUILD_SLOTS.release()
 
     payload["cache_hit"] = False
     payload["cache_age_s"] = 0
@@ -5072,24 +5097,64 @@ def get_top(
     return payload
 
 
+# Story ids that /cluster/{id} recently couldn't find, so a crawler asking for the
+# same old story again doesn't repeat the search. Bounded: oldest entries go first.
+_CLUSTER_MISS_TTL_S = max(0, _env_int("CLUSTER_MISS_TTL_S", 600))
+_CLUSTER_MISS_MAX = max(1, _env_int("CLUSTER_MISS_MAX", 2000))
+_CLUSTER_MISSES: Dict[str, float] = {}
+_CLUSTER_MISSES_LOCK = threading.Lock()
+
+
+def _cluster_recently_missed(cid: str) -> bool:
+    with _CLUSTER_MISSES_LOCK:
+        expires = _CLUSTER_MISSES.get(cid)
+        if expires is None:
+            return False
+        if expires < time.time():
+            _CLUSTER_MISSES.pop(cid, None)
+            return False
+        return True
+
+
+def _remember_cluster_miss(cid: str) -> None:
+    if _CLUSTER_MISS_TTL_S <= 0:
+        return
+    with _CLUSTER_MISSES_LOCK:
+        _CLUSTER_MISSES.pop(cid, None)
+        _CLUSTER_MISSES[cid] = time.time() + _CLUSTER_MISS_TTL_S
+        while len(_CLUSTER_MISSES) > _CLUSTER_MISS_MAX:
+            _CLUSTER_MISSES.pop(next(iter(_CLUSTER_MISSES)))
+
+
 @app.get("/cluster/{cluster_id}")
 def get_cluster_by_id(cluster_id: str):
-    """Look up a single cluster by its ID.
+    """Look up a single story (cluster) by its ID, for the article pages.
 
-    Search strategy (in order):
-    1. Search top_cache for a cached payload containing this cluster_id (fast, covers recent results)
-    2. Live scan across all regions with a 30-day window (slower, covers fresh RSS data)
-    3. Fall back to cached enrichment data if the cluster_id exists in cluster_enrich_cache
+    1. The cached /top pages: SQLite finds the few pages that mention the id, so
+       only those are read into memory (it used to load every cached page at once).
+    2. The saved translation, as a minimal stub, for stories no longer on any page.
+
+    There used to be a step between them that re-downloaded and re-sorted every
+    feed in every region over 30 days to find one story. Crawlers asking for old
+    stories set it off over and over, and it ran the 512Mi container out of
+    memory several times a day. It could only ever find Mexico and Central
+    America stories still in their feeds, so it is gone.
     """
     cid = (cluster_id or "").strip()
     if not cid:
         raise HTTPException(status_code=400, detail="cluster_id required")
+    if len(cid) > 128:
+        raise HTTPException(status_code=404, detail="Cluster not found")
+    if _cluster_recently_missed(cid):
+        raise HTTPException(status_code=404, detail="Cluster not found")
 
-    # --- Strategy 1: search top_cache payloads ---
+    # --- 1: cached /top pages that contain this id ---
+    lookup_failed = False
     try:
         with _db() as conn:
             rows = conn.execute(
-                "SELECT payload_json FROM top_cache ORDER BY created_utc DESC"
+                "SELECT payload_json FROM top_cache WHERE instr(payload_json, ?) > 0 ORDER BY created_utc DESC LIMIT 5",
+                (cid,),
             ).fetchall()
         for (payload_json,) in rows:
             try:
@@ -5107,34 +5172,9 @@ def get_cluster_by_id(cluster_id: str):
             except Exception:
                 continue
     except Exception:
-        pass
+        lookup_failed = True
 
-    # --- Strategy 2: live scan all regions, 30-day window ---
-    for region_key in LIVE_REGION_KEYS:
-        try:
-            raw = _collect_items(region=region_key, subdivision="all", range="720h", q="", scan_cap=3000)
-            for it in raw:
-                it["topic"] = _topic_label(it)
-                score, factors = _rank_score_and_factors(it)
-                it["rank_score"] = score
-                it["rank_factors"] = factors
-
-            clusters = _cluster_items_v2(raw)
-            _release_memory()
-            for cobj in clusters:
-                if cobj.get("cluster_id") == cid:
-                    best = cobj.get("best_item")
-                    if isinstance(best, dict):
-                        cached_enrich = _get_cached_cluster_enrich(cid)
-                        if cached_enrich:
-                            best["title_en"] = cached_enrich.get("title_en") or best.get("title_en", "")
-                            best["summary_en"] = cached_enrich.get("summary_en") or best.get("summary_en", "")
-                        cobj["best_item"] = _strip_internal_fields(best)
-                    return {"found": True, "source": "live", "region": region_key, "cluster": cobj}
-        except Exception:
-            continue
-
-    # --- Strategy 3: return cached enrichment data as a minimal stub ---
+    # --- 2: saved translation only, as a minimal stub ---
     cached_enrich = _get_cached_cluster_enrich(cid)
     if cached_enrich:
         return {
@@ -5149,6 +5189,12 @@ def get_cluster_by_id(cluster_id: str):
             },
         }
 
+    if lookup_failed:
+        # Couldn't read the cache (e.g. database busy): say so rather than "not
+        # found", which the article page would cache for a day.
+        raise HTTPException(status_code=503, detail="Story lookup failed, try again shortly")
+
+    _remember_cluster_miss(cid)
     raise HTTPException(status_code=404, detail="Cluster not found")
 
 
@@ -5470,7 +5516,8 @@ def _worker_loop() -> None:
                         # Build the page exactly as visitors get it (the site asks for the
                         # top 30), so the stories translated here are the ones shown there.
                         page_limit = _hard_cap_limit(region_key, subdivision_key, 30)
-                        clusters = _build_top_clusters(region_key, subdivision_key, r, "", page_limit)
+                        with _TOP_BUILD_SLOTS:
+                            clusters = _build_top_clusters(region_key, subdivision_key, r, "", page_limit)
                         top_clusters = clusters[: int(scan_limit)]
                         bucket_scanned = len(top_clusters)
 

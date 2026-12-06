@@ -71,23 +71,59 @@ function formatDate(iso: string): string {
   }
 }
 
-function relativeTime(iso: string): string {
+// A fixed date and time, e.g. "6 Dec, 14:05 UTC". The page is cached for a day,
+// so a relative time ("5m ago") would be wrong for most of that day.
+function shortDate(iso: string): string {
   try {
-    const diff = Date.now() - new Date(iso).getTime();
-    const mins = Math.floor(diff / 60000);
-    if (mins < 60) return `${mins}m ago`;
-    const hrs = Math.floor(mins / 60);
-    if (hrs < 24) return `${hrs}h ago`;
-    return `${Math.floor(hrs / 24)}d ago`;
+    return new Date(iso).toLocaleString("en-GB", {
+      day: "numeric",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "UTC",
+      timeZoneName: "short",
+    });
   } catch {
     return "";
   }
 }
 
 /* ------------------------------------------------------------------ */
+/*  Caching                                                            */
+/* ------------------------------------------------------------------ */
+
+// Each article page is built on its first visit and then served from Vercel's
+// cache for a day. Before, every visit rebuilt the page on a Vercel Function,
+// and crawlers working through hundreds of articles used up the free plan's
+// CPU allowance. (So the page shows dates, not "5m ago", which would go stale.)
+const ARTICLE_REVALIDATE_S = 86400;
+export const revalidate = 86400;
+export const dynamicParams = true;
+export function generateStaticParams() {
+  return [];
+}
+export const maxDuration = 30;
+
+/* ------------------------------------------------------------------ */
 /*  Data fetching                                                      */
 /* ------------------------------------------------------------------ */
 
+const FETCH_TIMEOUT_MS = 15000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * null only when the backend says the story doesn't exist (404), so the page
+ * shows "not found". Any other failure (backend restarting, busy, slow) throws:
+ * the visitor gets an error now, but a real article is never cached as
+ * "not found" for a day, and an already-cached copy keeps being served.
+ */
 async function fetchCluster(
   region: string,
   clusterId: string
@@ -95,22 +131,22 @@ async function fetchCluster(
   const backend =
     process.env.BACKEND_URL || "http://127.0.0.1:8000";
 
-  try {
-    // Direct cluster lookup — works for any age article
-    const res = await fetch(
-      `${backend}/cluster/${encodeURIComponent(clusterId)}`,
-      { next: { revalidate: 300 } } // ISR: revalidate every 5 min
-    );
-    if (!res.ok) return null;
+  // Direct cluster lookup by id
+  const res = await withTimeout(
+    fetch(`${backend}/cluster/${encodeURIComponent(clusterId)}`, {
+      next: { revalidate: ARTICLE_REVALIDATE_S },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    }),
+    FETCH_TIMEOUT_MS
+  );
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`backend /cluster returned ${res.status}`);
 
-    const data = await res.json();
-    if (data?.found && data?.cluster) {
-      return data.cluster as Cluster;
-    }
-    return null;
-  } catch {
-    return null;
+  const data = await res.json();
+  if (data?.found && data?.cluster) {
+    return data.cluster as Cluster;
   }
+  return null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -281,7 +317,7 @@ export default async function ArticlePage({ params }: PageProps) {
               className="text-gray-500 dark:text-gray-400"
               title={formatDate(pubDate)}
             >
-              {formatDate(pubDate)} · {relativeTime(pubDate)}
+              {formatDate(pubDate)}
             </time>
           )}
         </div>
@@ -365,7 +401,7 @@ export default async function ArticlePage({ params }: PageProps) {
                     </a>
                     {s.published_utc && (
                       <span className="text-xs text-gray-400">
-                        {relativeTime(s.published_utc)}
+                        {shortDate(s.published_utc)}
                       </span>
                     )}
                   </div>
