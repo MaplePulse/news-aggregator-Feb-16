@@ -2509,10 +2509,23 @@ def _top_cache_key(region: str, subdivision: str, range: str, q: str, limit: int
     return f"top|region={rg}|subdivision={sd}|range={r}|q={qq}|limit={lim}|sources={src}"
 
 
-def _top_cache_get(cache_key: str) -> Optional[Tuple[Dict[str, Any], int]]:
+def _top_stale_max_s() -> int:
+    """How old a saved page may be and still be shown when the backend is too busy
+    to build a fresh one (better a page from a few minutes ago than an empty one)."""
+    try:
+        return int((os.getenv("TOP_STALE_MAX_S") or "43200").strip())
+    except Exception:
+        return 43200
+
+
+def _top_cache_get(cache_key: str, max_age_s: Optional[int] = None) -> Optional[Tuple[Dict[str, Any], int]]:
+    """A saved /top page and its age in seconds, if it is younger than max_age_s
+    (default: the normal TTL)."""
     ttl = _top_ttl_s()
     if ttl <= 0:
         return None
+    if max_age_s is not None:
+        ttl = max(ttl, int(max_age_s))
 
     with _db() as conn:
         row = conn.execute(
@@ -5014,14 +5027,20 @@ def _build_top_clusters(
 # background translator's builds count too). Each build downloads and sorts a
 # region's feeds. When ~30 region and country pages were asked for within a few
 # seconds, the builds all ran side by side and pushed the 512Mi container over
-# its memory limit. A request that can't get a slot within TOP_BUILD_WAIT_S gets
-# a quick 503; the site then keeps showing its last good copy of that page.
+# its memory limit. A request that can't get a slot in time gets the last saved
+# copy of that page (the background translator re-saves every page every ~10 min),
+# marked cache_stale. Only when no copy younger than TOP_STALE_MAX_S exists does it
+# get a 503. The site shows "We couldn't load headlines" on a 503, so this matters:
+# the translator's own builds hold a slot, and requests that arrived mid-cycle
+# used to wait 15s and then get an empty page.
 _TOP_BUILD_SLOTS = threading.BoundedSemaphore(max(1, _env_int("TOP_BUILD_CONCURRENCY", 2)))
 _TOP_BUILD_WAIT_S = max(1, _env_int("TOP_BUILD_WAIT_S", 15))
+# With an older copy in hand, don't keep the visitor waiting as long for a fresh one.
+_TOP_BUILD_WAIT_STALE_S = max(1, _env_int("TOP_BUILD_WAIT_STALE_S", 5))
 
 
-def _top_cached_response(cache_key: str) -> Optional[Dict[str, Any]]:
-    cached = _top_cache_get(cache_key)
+def _top_cached_response(cache_key: str, max_age_s: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    cached = _top_cache_get(cache_key, max_age_s=max_age_s)
     if not cached:
         return None
     payload, age_s = cached
@@ -5031,6 +5050,7 @@ def _top_cached_response(cache_key: str) -> Optional[Dict[str, Any]]:
     payload["cache_hit"] = True
     payload["cache_age_s"] = age_s
     payload["cache_ttl_s"] = _top_ttl_s()
+    payload["cache_stale"] = age_s > _top_ttl_s()
 
     return _strip_internal_fields(payload)
 
@@ -5065,7 +5085,11 @@ def get_top(
     if cached_payload is not None:
         return cached_payload
 
-    if not _TOP_BUILD_SLOTS.acquire(timeout=_TOP_BUILD_WAIT_S):
+    stale_payload = _top_cached_response(cache_key, max_age_s=_top_stale_max_s())
+    wait_s = _TOP_BUILD_WAIT_STALE_S if stale_payload is not None else _TOP_BUILD_WAIT_S
+    if not _TOP_BUILD_SLOTS.acquire(timeout=wait_s):
+        if stale_payload is not None:
+            return stale_payload
         raise HTTPException(status_code=503, detail="Busy building other pages, try again shortly")
     try:
         # Another request may have built this page while we waited for a slot.
