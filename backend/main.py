@@ -581,6 +581,35 @@ SOURCES: List[Dict[str, Any]] = [
         "source_logo": "https://www.jornada.com.mx/favicon.ico",
         "feed_url": "https://www.jornada.com.mx/rss/capital.xml?v=1",
     },
+    # La Jornada's Capital feed is stamped once a day, so when an edition is late everything
+    # in it is over 24h old and CDMX was left with no headlines at all (15 Dec 2026). These two
+    # city sections post all day, with a proper time on each story.
+    {
+        "id": "el_universal_mx_cdmx_metropoli",
+        "name": "El Universal - Metrópoli (CDMX)",
+        "region_key": "mexico",
+        "subdivision_key": "cdmx",
+        "country_key": "cdmx",
+        "subdivision_code": "CDMX",
+        "country_code": "CDMX",
+        "subdivision_flag_url": "https://flagcdn.com/w40/mx.png",
+        "country_flag_url": "https://flagcdn.com/w40/mx.png",
+        "source_logo": "https://www.eluniversal.com.mx/favicon.ico",
+        "feed_url": "https://www.eluniversal.com.mx/arc/outboundfeeds/rss/category/metropoli/?outputType=xml",
+    },
+    {
+        "id": "reforma_mx_cdmx_ciudad",
+        "name": "Reforma - Ciudad (CDMX)",
+        "region_key": "mexico",
+        "subdivision_key": "cdmx",
+        "country_key": "cdmx",
+        "subdivision_code": "CDMX",
+        "country_code": "CDMX",
+        "subdivision_flag_url": "https://flagcdn.com/w40/mx.png",
+        "country_flag_url": "https://flagcdn.com/w40/mx.png",
+        "source_logo": "https://www.reforma.com/favicon.ico",
+        "feed_url": "https://www.reforma.com/rss/ciudad.xml",
+    },
     {
         "id": "la_jornada_mx_politica",
         "name": "La Jornada - Política (MX)",
